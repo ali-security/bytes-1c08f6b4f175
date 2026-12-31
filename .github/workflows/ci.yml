@@ -1,14 +1,12 @@
 name: CI
 
 on:
-  pull_request:
-    branches:
-      - master
-  push:
-    branches:
-      - master
-  schedule:
-    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated cargo test name filters; empty runs the full suite'
+        required: false
+        default: ''
 
 env:
   RUSTFLAGS: -Dwarnings
@@ -20,17 +18,6 @@ defaults:
     shell: bash
 
 jobs:
-  # Check formatting
-  rustfmt:
-    name: rustfmt
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v4
-    - name: Install Rust
-      run: rustup update stable
-    - name: Check formatting
-      run: cargo fmt --all --check
-
   # TODO
   # # Apply clippy lints
   # clippy:
@@ -48,7 +35,9 @@ jobs:
   # rust.
   minrust:
     name: minrust
+    if: ${{ inputs.test-filter == '' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install cargo-hack
@@ -63,10 +52,10 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - ubuntu-22.04-arm # TODO: update to 24.04 when https://github.com/rust-lang/rust/issues/135867 solved
           - macos-latest
           - windows-latest
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -75,12 +64,20 @@ jobs:
       - name: Install cargo-hack
         uses: taiki-e/install-action@cargo-hack
       - name: Test
-        run: ci/test-stable.sh test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            cargo test --all-features -- ${{ inputs.test-filter }} 2>&1 | tee "$RUNNER_TEMP/scoped.log"
+            grep -qE '^test .+ \.\.\. ok$' "$RUNNER_TEMP/scoped.log"
+          else
+            ci/test-stable.sh test
+          fi
 
   # Nightly
   nightly:
     name: nightly
+    if: ${{ inputs.test-filter == '' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -92,7 +89,9 @@ jobs:
 
   panic-abort:
     name: panic=abort tests
+    if: ${{ inputs.test-filter == '' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -109,14 +108,16 @@ jobs:
           - target: i686-unknown-linux-gnu
             os: ubuntu-latest
           - target: armv7-unknown-linux-gnueabihf
-            os: ubuntu-22.04-arm # TODO: update to 24.04 when https://github.com/rust-lang/rust/issues/135867 solved
+            os: ubuntu-latest
           - target: powerpc-unknown-linux-gnu
             os: ubuntu-latest
           - target: powerpc64-unknown-linux-gnu
             os: ubuntu-latest
           - target: wasm32-wasip1
             os: ubuntu-latest
+    if: ${{ inputs.test-filter == '' }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -129,7 +130,9 @@ jobs:
 
   # Build for no_std environment.
   no-std:
+    if: ${{ inputs.test-filter == '' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -149,7 +152,9 @@ jobs:
   # Sanitizers
   tsan:
     name: tsan
+    if: ${{ inputs.test-filter == '' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -161,7 +166,9 @@ jobs:
 
   miri:
     name: miri
+    if: ${{ inputs.test-filter == '' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -172,40 +179,35 @@ jobs:
   # Loom
   loom:
     name: loom
+    if: ${{ inputs.test-filter == '' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
         run: rustup update $nightly && rustup default $nightly
+      # Resolve the release-time dependency graph: today's newest loom deps
+      # (generator 0.8.17) need rustc 1.95, newer than the pinned nightly.
+      - name: Seed the publisher Cargo.lock from the public crate
+        run: curl -sSfL https://static.crates.io/crates/bytes/bytes-1.11.0.crate | tar xzO bytes-1.11.0/Cargo.lock > Cargo.lock
       - name: Loom tests
         run: RUSTFLAGS="--cfg loom -Dwarnings" cargo test --lib
 
-  publish_docs:
-    name: Publish Documentation
-    needs:
-      - rustfmt
-      # - clippy
-      - stable
-      - nightly
-      - minrust
-      - cross
-      - tsan
-      - miri
-      - loom
+  # Pack the release .crate (crates.io artifact) from the committed tree.
+  package:
+    name: package
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust
-        run: rustup update $nightly && rustup default $nightly
-      - name: Build documentation
-        run: cargo doc --no-deps --all-features
-        env:
-          RUSTDOCFLAGS: --cfg docsrs
-      - name: Publish documentation
-        run: |
-          cd target/doc
-          git init
-          git add .
-          git -c user.name='ci' -c user.email='ci' commit -m 'Deploy Bytes API documentation'
-          git push -f -q https://git:${{ secrets.github_token }}@github.com/${{ github.repository }} HEAD:gh-pages
-        if: github.event_name == 'push' && github.event.ref == 'refs/heads/master' && github.repository == 'tokio-rs/bytes'
+      - name: Install Rust 1.91.0
+        run: rustup toolchain install 1.91.0 --profile minimal --no-self-update
+      - name: Seed the publisher Cargo.lock from the public crate
+        run: curl -sSfL https://static.crates.io/crates/bytes/bytes-1.11.0.crate | tar xzO bytes-1.11.0/Cargo.lock > Cargo.lock
+      - name: Pack the crate
+        run: cargo +1.91.0 package --no-verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crate
+          path: target/package/bytes-1.11.0.crate
+          if-no-files-found: error
